@@ -374,6 +374,7 @@ prepare_linux_gnupg() {
   if [[ -L "$config" ]]; then
     case "$(readlink -f "$config")" in
       "$HOME/dev/dotfiles/home/gnupg/.gnupg/gpg-agent.conf") unlink "$config" ;;
+      "$HOME/dev/dotfiles/home/gnupg-linux/.gnupg/gpg-agent.conf") ;;
       *) echo "devbox-dev: refusing to replace unrelated GPG agent config" >&2; exit 1 ;;
     esac
   fi

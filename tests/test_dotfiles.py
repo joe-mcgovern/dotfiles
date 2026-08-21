@@ -324,6 +324,8 @@ class DevboxDevTest(unittest.TestCase):
         self.assertIn('[[ -f "$config" && ! -L "$config" ]] || return 0', script)
         self.assertIn("refusing to replace customized GitHub CLI preferences", script)
         self.assertIn("refusing to replace customized GPG agent config", script)
+        self.assertIn('home/gnupg-linux/.gnupg/gpg-agent.conf") ;;', script)
+        self.assertIn("refusing to replace unrelated GPG agent config", script)
         self.assertIn("gh-config.pre-adoption.yml", script)
         self.assertIn("refusing to update dirty checkout", script)
         self.assertIn("unexpected origin", script)
