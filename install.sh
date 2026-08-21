@@ -36,6 +36,18 @@ bwrap_sandbox_works() {
     --ro-bind / / --dev /dev --proc /proc /bin/true
 }
 
+configure_login_shell() {
+  local zsh_path current_shell
+  zsh_path="$(command -v zsh)"
+  current_shell="$(getent passwd "$USER" | cut -d: -f7)"
+  if [[ "$current_shell" != "$zsh_path" ]]; then
+    info "Setting zsh as the login shell..."
+    sudo usermod --shell "$zsh_path" "$USER"
+  fi
+  [[ "$(getent passwd "$USER" | cut -d: -f7)" == "$zsh_path" ]] \
+    || die "failed to set zsh as the login shell"
+}
+
 install_bwrap_apparmor_profile() {
   [[ -r /sys/module/apparmor/parameters/enabled ]] || return 0
   grep -Fqx Y /sys/module/apparmor/parameters/enabled || return 0
@@ -219,6 +231,7 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64)
     command -v apt-get >/dev/null 2>&1 || die "apt-get is required on Linux x86_64"
     install_linux_packages
+    configure_login_shell
     install_bwrap_apparmor_profile
     export PATH="$HOME/.local/bin:$PATH"
     install_neovim

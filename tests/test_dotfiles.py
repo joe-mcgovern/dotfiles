@@ -355,6 +355,12 @@ class LinuxTerminalSupportTest(unittest.TestCase):
         self.assertIn("    kitty-terminfo \\\n", installer)
         self.assertIn("infocmp xterm-kitty >/dev/null", workspace_dev)
 
+    def test_sets_and_verifies_zsh_as_the_linux_login_shell(self):
+        installer = (ROOT / "install.sh").read_text()
+        self.assertIn("configure_login_shell", installer)
+        self.assertIn('sudo usermod --shell "$zsh_path" "$USER"', installer)
+        self.assertIn("failed to set zsh as the login shell", installer)
+
 
 class LinuxCodexSandboxSupportTest(unittest.TestCase):
     def test_installs_narrow_bubblewrap_apparmor_profile(self):
