@@ -141,6 +141,10 @@ known_generated_gh_config() {
 
 adopt_generated_gh_config() {
   local config="$HOME/.config/gh/config.yml" state_dir="$HOME/.local/state/devbox-dev"
+  local managed_config="$dotfiles/home/gh/.config/gh/config.yml"
+  if [[ -e "$config" && "$(readlink -f "$config")" == "$(readlink -f "$managed_config")" ]]; then
+    return 0
+  fi
   [[ -f "$config" && ! -L "$config" ]] || return 0
   known_generated_gh_config || {
     echo "devbox-dev: refusing to replace customized GitHub CLI preferences: $config" >&2

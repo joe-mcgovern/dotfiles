@@ -320,6 +320,7 @@ class DevboxDevTest(unittest.TestCase):
         self.assertIn("known_exported_gitconfig", script)
         self.assertIn("adopting existing git config-tool and gh configuration", script)
         self.assertIn("known_generated_gh_config", script)
+        self.assertIn('readlink -f "$managed_config"', script)
         self.assertIn('[[ -f "$config" && ! -L "$config" ]] || return 0', script)
         self.assertIn("refusing to replace customized GitHub CLI preferences", script)
         self.assertIn("refusing to replace customized GPG agent config", script)
