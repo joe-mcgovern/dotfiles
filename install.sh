@@ -31,6 +31,11 @@ install_linux_packages() {
     zsh
 }
 
+bwrap_sandbox_works() {
+  bwrap --unshare-user --uid 0 --gid 0 --unshare-net \
+    --ro-bind / / --dev /dev --proc /proc /bin/true
+}
+
 install_bwrap_apparmor_profile() {
   [[ -r /sys/module/apparmor/parameters/enabled ]] || return 0
   grep -Fqx Y /sys/module/apparmor/parameters/enabled || return 0
@@ -40,6 +45,10 @@ install_bwrap_apparmor_profile() {
   local source="$DOTFILES_DIR/config/bwrap.apparmor"
   local target=/etc/apparmor.d/bwrap
   if [[ -e "$target" ]] && ! cmp -s "$source" "$target"; then
+    if bwrap_sandbox_works; then
+      info "Preserving functional customized Bubblewrap AppArmor profile: $target"
+      return
+    fi
     die "refusing to replace customized AppArmor profile: $target"
   fi
 
@@ -48,8 +57,7 @@ install_bwrap_apparmor_profile() {
   sudo install -m 0644 "$source" "$target"
   sudo apparmor_parser -r "$target"
 
-  bwrap --unshare-user --uid 0 --gid 0 --unshare-net \
-    --ro-bind / / --dev /dev --proc /proc /bin/true \
+  bwrap_sandbox_works \
     || die "Bubblewrap user/network namespace smoke test failed"
 }
 

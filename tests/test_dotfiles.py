@@ -360,6 +360,8 @@ class LinuxCodexSandboxSupportTest(unittest.TestCase):
 
         self.assertIn("    bubblewrap \\\n", installer)
         self.assertIn("install_bwrap_apparmor_profile", installer)
+        self.assertIn("bwrap_sandbox_works", installer)
+        self.assertIn("Preserving functional customized Bubblewrap AppArmor profile", installer)
         self.assertIn("refusing to replace customized AppArmor profile", installer)
         self.assertIn("bwrap --unshare-user", installer)
         self.assertIn("profile bwrap /usr/bin/bwrap flags=(unconfined)", profile)
