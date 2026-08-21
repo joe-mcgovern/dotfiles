@@ -13,3 +13,4 @@ tags
 .beads-credential-key
 
 **/.claude/settings.local.json
+**/.pi-subagents

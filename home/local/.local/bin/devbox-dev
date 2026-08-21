@@ -1,0 +1,512 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  devbox-dev sync <ssh-host>
+  devbox-dev verify <ssh-host>
+
+Private settings are loaded from .private/dev.env in the dotfiles checkout.
+Set DOTFILES_PRIVATE_CONFIG to use another file.
+EOF
+  exit 1
+}
+
+die() {
+  printf 'devbox-dev: %s\n' "$*" >&2
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+dotfiles_root() {
+  local script_path
+  script_path="$(realpath "$0")"
+  cd "$(dirname "$script_path")/../../../.." && pwd
+}
+
+load_private_config() {
+  local root config variable
+  root="$(dotfiles_root)"
+  config="${DOTFILES_PRIVATE_CONFIG:-$root/.private/dev.env}"
+  [[ -r "$config" ]] || die "private config not found: $config (copy config/private.env.example to .private/dev.env)"
+  # shellcheck disable=SC1090
+  source "$config"
+  for variable in DEV_PI_CONFIG_REPOSITORY DEV_PI_PACKAGES_REPOSITORY \
+    DEV_PI_PACKAGES_PATH DEV_GITHUB_ORGS DEV_PACKAGES_SSH_HOST \
+    DEV_DDTOOL_BINARY_BASE_URL DEV_DDTOOL_SERVICE DEV_DDTOOL_DATACENTER \
+    DEV_GIT_CONFIG_INCLUDE DEV_GIT_USER_NAME DEV_GIT_USER_EMAIL; do
+    [[ -n "${!variable:-}" ]] || die "missing $variable in $config"
+  done
+}
+
+encode() {
+  printf '%s' "$1" | base64
+}
+
+validate_host() {
+  [[ "$1" =~ ^[A-Za-z0-9_.@-]+$ && "$1" != -* ]] || die "invalid SSH host: $1"
+}
+
+validate_repository() {
+  [[ "$1" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "invalid GitHub repository: $1"
+}
+
+require_forwarded_auth() {
+  [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]] \
+    || die "SSH_AUTH_SOCK is required to access private repositories"
+  ssh-add -l >/dev/null 2>&1 || die "no SSH identity is available through SSH_AUTH_SOCK"
+}
+
+github_repository() {
+  local origin="$1" repository
+  case "$origin" in
+    git@github.com:*) repository="${origin#git@github.com:}" ;;
+    https://github.com/*) repository="${origin#https://github.com/}" ;;
+    *) die "dotfiles origin is not a github.com repository: $origin" ;;
+  esac
+  repository="${repository%.git}"
+  validate_repository "$repository"
+  printf '%s\n' "$repository"
+}
+
+dotfiles_repository() {
+  local script_path dotfiles_dir origin
+  script_path="$(realpath "$0")"
+  dotfiles_dir="$(cd "$(dirname "$script_path")/../../../.." && pwd)"
+  origin="$(git -C "$dotfiles_dir" remote get-url origin)" \
+    || die "could not determine the dotfiles origin"
+  github_repository "$origin"
+}
+
+verify_forwarding() {
+  local host="$1"
+  ssh -G "$host" | awk '$1 == "forwardagent" && $2 == "yes" { found = 1 } END { exit !found }' \
+    || die "SSH host $host does not enable ForwardAgent"
+}
+
+bootstrap_dotfiles() {
+  local host="$1" repository="$2" config_include="$3"
+  ssh -o BatchMode=yes "$host" bash -s -- "$repository" "$config_include" <<'REMOTE'
+set -euo pipefail
+
+repository="$1"
+config_include="$2"
+dotfiles="$HOME/dev/dotfiles"
+portable_gitconfig="$dotfiles/home/git-linux/dot-gitconfig"
+
+[[ "$(uname -s):$(uname -m)" == Linux:x86_64 ]] || {
+  echo "devbox-dev: only Linux x86_64 devboxes are currently supported" >&2
+  exit 1
+}
+sudo -n true 2>/dev/null || {
+  echo "devbox-dev: passwordless sudo is required for provisioning" >&2
+  exit 1
+}
+
+sync_repository() {
+  local url="$1" destination="$2"
+  if [[ -e "$destination" && ! -d "$destination/.git" ]]; then
+    echo "devbox-dev: existing path is not a Git checkout: $destination" >&2
+    exit 1
+  fi
+  if [[ ! -d "$destination/.git" ]]; then
+    git clone --recursive "$url" "$destination"
+    return
+  fi
+  [[ -z "$(git -C "$destination" status --porcelain)" ]] || {
+    echo "devbox-dev: refusing to update dirty checkout: $destination" >&2
+    exit 1
+  }
+  git -C "$destination" pull --ff-only
+  git -C "$destination" submodule update --init --recursive
+}
+
+mkdir -p "$HOME/dev"
+sync_repository "https://github.com/${repository}.git" "$dotfiles"
+
+known_generated_gh_config() {
+  local config="$HOME/.config/gh/config.yml"
+  [[ "$(gh config get git_protocol 2>/dev/null)" == https ]]
+  [[ -z "$(gh config get editor 2>/dev/null)" ]]
+  [[ "$(gh config get prompt 2>/dev/null)" == enabled ]]
+  [[ "$(gh alias list 2>/dev/null)" == 'co: pr checkout' ]]
+  ! sed -nE 's/^([a-z_]+):.*/\1/p' "$config" \
+    | grep -Ev '^(version|git_protocol|editor|prompt|prefer_editor_prompt|pager|aliases|http_unix_socket|browser|color_labels|accessible_colors|accessible_prompter|spinner)$' \
+    | grep -q .
+}
+
+adopt_generated_gh_config() {
+  local config="$HOME/.config/gh/config.yml" state_dir="$HOME/.local/state/devbox-dev"
+  [[ -f "$config" && ! -L "$config" ]] || return 0
+  known_generated_gh_config || {
+    echo "devbox-dev: refusing to replace customized GitHub CLI preferences: $config" >&2
+    exit 1
+  }
+  mkdir -p "$state_dir"
+  [[ ! -e "$state_dir/gh-config.pre-adoption.yml" ]] || {
+    echo "devbox-dev: GitHub CLI preference backup already exists: $state_dir/gh-config.pre-adoption.yml" >&2
+    exit 1
+  }
+  mv "$config" "$state_dir/gh-config.pre-adoption.yml"
+  echo "devbox-dev: preserved generated GitHub CLI preferences before adopting dotfiles"
+}
+
+known_exported_gitconfig() {
+  local managed_include="$HOME/$config_include"
+  [[ "$(git config --file "$HOME/.gitconfig" --get-all include.path 2>/dev/null)" \
+    == "$managed_include" ]] || return 1
+  ! git config --file "$HOME/.gitconfig" --name-only --list 2>/dev/null \
+    | grep -Ev '^(include\.path|credential\.https://(github\.com|gist\.github\.com)\.helper)$' \
+    | grep -q .
+}
+
+# Older revisions stow the portable Linux gitconfig directly. Temporarily
+# restore that layout before installation, then use a regular include file so
+# git config-tool can safely add its managed configuration without modifying
+# the checkout through a symlink.
+adopt_generated_gh_config
+if [[ -L "$HOME/.gitconfig" ]]; then
+  [[ "$(readlink -f "$HOME/.gitconfig")" == "$(readlink -f "$portable_gitconfig")" ]] || {
+    echo "devbox-dev: refusing to replace an unrelated ~/.gitconfig symlink" >&2
+    exit 1
+  }
+  unlink "$HOME/.gitconfig"
+elif [[ -f "$HOME/.gitconfig" ]]; then
+  if head -3 "$HOME/.gitconfig" | grep -Fqx '# Managed by devbox-dev'; then
+    :
+  elif known_exported_gitconfig; then
+    echo "devbox-dev: adopting existing git config-tool and gh configuration"
+  else
+    echo "devbox-dev: refusing to replace unmanaged ~/.gitconfig" >&2
+    exit 1
+  fi
+  rm "$HOME/.gitconfig"
+fi
+
+if [[ -f "$HOME/.gnupg/gpg-agent.conf" && ! -L "$HOME/.gnupg/gpg-agent.conf" ]]; then
+  expected_gpg_config=$'default-cache-ttl 600\nmax-cache-ttl 7200'
+  [[ "$(cat "$HOME/.gnupg/gpg-agent.conf")" == "$expected_gpg_config" ]] || {
+    echo "devbox-dev: refusing to replace customized GPG agent config" >&2
+    exit 1
+  }
+  rm "$HOME/.gnupg/gpg-agent.conf"
+fi
+
+"$dotfiles/install.sh"
+
+if [[ -L "$HOME/.gitconfig" ]] \
+  && [[ "$(readlink -f "$HOME/.gitconfig")" == "$(readlink -f "$portable_gitconfig")" ]]; then
+  unlink "$HOME/.gitconfig"
+fi
+if [[ ! -e "$HOME/.gitconfig" ]]; then
+  cat > "$HOME/.gitconfig" <<EOF
+# Managed by devbox-dev
+[include]
+    path = $portable_gitconfig
+EOF
+fi
+REMOTE
+}
+
+sync_github_auth() {
+  local host="$1" organizations="$2" org
+  for org in $organizations; do
+    ddtool auth github token --org "$org" \
+      | ssh -o BatchMode=yes "$host" 'gh auth login --hostname github.com --with-token'
+  done
+  ssh -o BatchMode=yes "$host" 'gh auth setup-git'
+}
+
+configure_remote_shell_github_auth() {
+  local host="$1" organizations="$2" primary_org
+  read -r primary_org _ <<<"$organizations"
+  [[ "$primary_org" =~ ^[A-Za-z0-9_.-]+$ ]] \
+    || die "invalid primary GitHub organization: $primary_org"
+
+  ssh -o BatchMode=yes "$host" bash -s -- "$primary_org" <<'REMOTE'
+set -euo pipefail
+
+org="$1"
+local_zsh="$HOME/local.zsh"
+begin='# BEGIN devbox-dev GitHub auth'
+end='# END devbox-dev GitHub auth'
+temporary="$(mktemp)"
+trap 'rm -f "$temporary"' EXIT
+
+if [[ -f "$local_zsh" ]]; then
+  begin_count="$(grep -Fxc "$begin" "$local_zsh" || true)"
+  end_count="$(grep -Fxc "$end" "$local_zsh" || true)"
+  [[ "$begin_count" == "$end_count" && "$begin_count" -le 1 ]] || {
+    echo "devbox-dev: refusing to edit malformed managed block in $local_zsh" >&2
+    exit 1
+  }
+  awk -v begin="$begin" -v end="$end" '
+    $0 == begin { managed = 1; next }
+    $0 == end { managed = 0; next }
+    !managed { print }
+  ' "$local_zsh" > "$temporary"
+fi
+
+[[ ! -s "$temporary" ]] || printf '\n' >> "$temporary"
+printf '%s\n' "$begin" >> "$temporary"
+printf '%s\n' '# Generated by devbox-dev. This file contains configuration, not a token.' >> "$temporary"
+printf 'export DDTOOL_GITHUB_ORG=%q\n' "$org" >> "$temporary"
+cat >> "$temporary" <<'ZSH'
+ddtool-github-refresh() {
+  local token
+  token="$(ddtool auth github token --org "$DDTOOL_GITHUB_ORG")" || {
+    unset GH_TOKEN
+    return 1
+  }
+  export GH_TOKEN="$token"
+}
+
+if command -v ddtool >/dev/null 2>&1; then
+  ddtool-github-refresh || print -u2 \
+    'GitHub access needs attention: run ddtool auth github login, then ddtool-github-refresh.'
+fi
+ZSH
+printf '%s\n' "$end" >> "$temporary"
+
+install -m 600 "$temporary" "$local_zsh"
+REMOTE
+}
+
+install_remote_ddtool() {
+  local host="$1" binary_base_url="$2" version
+  ssh -o BatchMode=yes "$host" 'PATH="$HOME/.local/bin:$PATH"; command -v ddtool >/dev/null 2>&1' \
+    && return 0
+  version="$(curl --connect-timeout 10 --max-time 60 -fsSL "$binary_base_url/LATEST" | sed 's/^v//')"
+  [[ -n "$version" ]] || die "could not determine ddtool version"
+  curl --connect-timeout 10 --max-time 300 -fsSL \
+    "$binary_base_url/v${version}/ddtool.tar.gz" \
+    | ssh -o BatchMode=yes "$host" 'set -euo pipefail
+temporary="$(mktemp -d)"
+trap '\''rm -f "$temporary/ddtool_linux_amd64"; rmdir "$temporary"'\'' EXIT
+tar xzf - -C "$temporary" ./ddtool_linux_amd64
+mkdir -p "$HOME/.local/bin"
+install -m 755 "$temporary/ddtool_linux_amd64" "$HOME/.local/bin/ddtool"'
+  ssh -o BatchMode=yes "$host" 'PATH="$HOME/.local/bin:$PATH" command -v ddtool >/dev/null'
+}
+
+finalize_pi() {
+  local host="$1" pi_repository="$2" packages_repository="$3" packages_path="$4"
+  local packages_host="$5" auth_service="$6" auth_datacenter="$7"
+  local user_name_encoded="$8" user_email_encoded="$9"
+  ssh -o BatchMode=yes "$host" bash -s -- "$pi_repository" "$packages_repository" \
+    "$packages_path" "$packages_host" "$auth_service" "$auth_datacenter" \
+    "$user_name_encoded" "$user_email_encoded" <<'REMOTE'
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.bun/bin:$PATH"
+pi_repository="$1"
+packages_repository="$2"
+packages_path="$3"
+packages_host="$4"
+auth_service="$5"
+auth_datacenter="$6"
+git_user_name="$(printf '%s' "$7" | base64 --decode)"
+git_user_email="$(printf '%s' "$8" | base64 --decode)"
+
+[[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]] || {
+  echo "devbox-dev: forwarded SSH_AUTH_SOCK is required for private repositories" >&2
+  exit 1
+}
+ssh-add -l >/dev/null 2>&1 || {
+  echo "devbox-dev: forwarded SSH agent has no identity" >&2
+  exit 1
+}
+
+sync_repository() {
+  local url="$1" destination="$2" expected="$3" actual
+  if [[ -e "$destination" && ! -d "$destination/.git" ]]; then
+    echo "devbox-dev: existing path is not a Git checkout: $destination" >&2
+    exit 1
+  fi
+  if [[ ! -d "$destination/.git" ]]; then
+    git clone "$url" "$destination"
+    return
+  fi
+  actual="$(git -C "$destination" remote get-url origin)"
+  [[ "$actual" == "$expected" ]] || {
+    echo "devbox-dev: unexpected origin for $destination: $actual" >&2
+    exit 1
+  }
+  [[ -z "$(git -C "$destination" status --porcelain)" ]] || {
+    echo "devbox-dev: refusing to update dirty checkout: $destination" >&2
+    exit 1
+  }
+  git -C "$destination" pull --ff-only
+}
+
+initialize_pass() {
+  [[ -s "$HOME/.password-store/.gpg-id" ]] && return
+  local email identity key_id name
+  name="$(git config --includes --get user.name)"
+  email="$(git config --includes --get user.email)"
+  [[ -n "$name" && -n "$email" ]] || {
+    echo "devbox-dev: Git name and email are required before initializing pass" >&2
+    exit 1
+  }
+  key_id="$(gpg --batch --with-colons --list-secret-keys "$email" 2>/dev/null \
+    | awk -F: '$1 == "sec" { print $5; exit }')"
+  if [[ -z "$key_id" ]]; then
+    identity="$name <$email>"
+    gpg --batch --pinentry-mode loopback --passphrase '' \
+      --quick-generate-key "$identity" default default 1y
+    key_id="$(gpg --batch --with-colons --list-secret-keys "$email" \
+      | awk -F: '$1 == "sec" { print $5; exit }')"
+  fi
+  [[ -n "$key_id" ]] || { echo "devbox-dev: failed to create a pass encryption key" >&2; exit 1; }
+  pass init "$key_id"
+}
+
+prepare_linux_gnupg() {
+  local config="$HOME/.gnupg/gpg-agent.conf"
+  if [[ -L "$config" ]]; then
+    case "$(readlink -f "$config")" in
+      "$HOME/dev/dotfiles/home/gnupg/.gnupg/gpg-agent.conf") unlink "$config" ;;
+      *) echo "devbox-dev: refusing to replace unrelated GPG agent config" >&2; exit 1 ;;
+    esac
+  fi
+  if [[ ! -e "$config" ]]; then
+    mkdir -p "$HOME/.gnupg"
+    chmod 700 "$HOME/.gnupg"
+    cat > "$config" <<'EOF'
+default-cache-ttl 600
+max-cache-ttl 7200
+EOF
+    chmod 600 "$config"
+  fi
+  gpgconf --kill gpg-agent 2>/dev/null || true
+}
+
+mkdir -p "$HOME/dev" "$HOME/$(dirname "$packages_path")" "$HOME/.local/bin"
+pi_url="git@github.com:${pi_repository}.git"
+packages_url="git@${packages_host}:${packages_repository}.git"
+sync_repository "$pi_url" "$HOME/dev/pi-config" "$pi_url"
+sync_repository "$packages_url" "$HOME/$packages_path" "$packages_url"
+
+sudo apt-get install -y -qq pass
+git config --file "$HOME/.gitconfig.local" user.name "$git_user_name"
+git config --file "$HOME/.gitconfig.local" user.email "$git_user_email"
+chmod 600 "$HOME/.gitconfig.local"
+prepare_linux_gnupg
+initialize_pass
+"$HOME/dev/pi-config/install.sh"
+
+getent ahosts "$auth_datacenter" >/dev/null 2>&1 || {
+  echo "devbox-dev: configured model datacenter is not reachable; connect this host to the required private network" >&2
+  exit 1
+}
+if ! timeout 30s ddtool auth token "$auth_service" --datacenter "$auth_datacenter" >/dev/null 2>&1; then
+  timeout 300s ddtool auth login --mode auth-code --datacenter "$auth_datacenter" </dev/null
+fi
+
+pi --no-session -p '/refresh-models preset terminal-bench-2.0-top10' </dev/null >/dev/null
+REMOTE
+}
+
+verify_devbox() {
+  local host="$1" pi_repository="$2" packages_repository="$3" packages_path="$4"
+  local packages_host="$5" auth_service="$6" auth_datacenter="$7"
+  ssh -o BatchMode=yes "$host" bash -s -- "$pi_repository" "$packages_repository" \
+    "$packages_path" "$packages_host" "$auth_service" "$auth_datacenter" <<'REMOTE'
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.bun/bin:$PATH"
+pi_repository="$1"
+packages_repository="$2"
+packages_path="$3"
+packages_host="$4"
+auth_service="$5"
+auth_datacenter="$6"
+
+[[ "$(uname -s):$(uname -m)" == Linux:x86_64 ]]
+for command in zsh tmux nvim starship fzf rg zoxide lazygit bun node npm pi openspec stow gh ddtool; do
+  command -v "$command" >/dev/null 2>&1 || {
+    echo "devbox-dev: missing required command: $command" >&2
+    exit 1
+  }
+done
+
+[[ -d "$HOME/dev/dotfiles/.git" ]]
+[[ "$(git -C "$HOME/dev/pi-config" remote get-url origin)" == "git@github.com:${pi_repository}.git" ]]
+[[ "$(git -C "$HOME/$packages_path" remote get-url origin)" \
+  == "git@${packages_host}:${packages_repository}.git" ]]
+
+git config --includes --get user.name >/dev/null
+git config --includes --get user.email >/dev/null
+git config --includes --get commit.gpgSign | grep -Fqx true
+gh auth status >/dev/null
+getent ahosts "$auth_datacenter" >/dev/null 2>&1 || {
+  echo "devbox-dev: configured model datacenter is not reachable; connect this host to the required private network" >&2
+  exit 1
+}
+timeout 30s ddtool auth token "$auth_service" --datacenter "$auth_datacenter" >/dev/null
+
+pi_home="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+for link in "$pi_home/AGENTS.md" "$pi_home/mcp.json" "$pi_home/bin/context-mode"; do
+  [[ -L "$link" ]] || {
+    echo "devbox-dev: expected Pi managed link: $link" >&2
+    exit 1
+  }
+done
+
+pi_response="$(pi -p 'Reply exactly DEVBOX_READY.' </dev/null 2>/dev/null)"
+[[ "$pi_response" == *DEVBOX_READY* ]] || {
+  echo "devbox-dev: Pi smoke test did not return DEVBOX_READY" >&2
+  exit 1
+}
+
+echo "devbox-dev: $HOSTNAME is ready"
+REMOTE
+}
+
+[[ $# -eq 2 ]] || usage
+command="$1"
+host="$2"
+validate_host "$host"
+
+require_command ssh
+verify_forwarding "$host"
+
+load_private_config
+pi_repository="$DEV_PI_CONFIG_REPOSITORY"
+packages_repository="$DEV_PI_PACKAGES_REPOSITORY"
+validate_repository "$pi_repository"
+validate_repository "$packages_repository"
+
+case "$command" in
+  sync)
+    require_command git
+    require_command git-config-tool
+    require_command ddtool
+    require_command curl
+    require_command ssh-add
+    require_forwarded_auth
+    repository="$(dotfiles_repository)"
+    bootstrap_dotfiles "$host" "$repository" "$DEV_GIT_CONFIG_INCLUDE"
+    git config-tool export "$host"
+    install_remote_ddtool "$host" "$DEV_DDTOOL_BINARY_BASE_URL"
+    configure_remote_shell_github_auth "$host" "$DEV_GITHUB_ORGS"
+    sync_github_auth "$host" "$DEV_GITHUB_ORGS"
+    finalize_pi "$host" "$pi_repository" "$packages_repository" \
+      "$DEV_PI_PACKAGES_PATH" "$DEV_PACKAGES_SSH_HOST" \
+      "$DEV_DDTOOL_SERVICE" "$DEV_DDTOOL_DATACENTER" \
+      "$(encode "$DEV_GIT_USER_NAME")" "$(encode "$DEV_GIT_USER_EMAIL")"
+    verify_devbox "$host" "$pi_repository" "$packages_repository" \
+      "$DEV_PI_PACKAGES_PATH" "$DEV_PACKAGES_SSH_HOST" \
+      "$DEV_DDTOOL_SERVICE" "$DEV_DDTOOL_DATACENTER"
+    ;;
+  verify)
+    verify_devbox "$host" "$pi_repository" "$packages_repository" \
+      "$DEV_PI_PACKAGES_PATH" "$DEV_PACKAGES_SSH_HOST" \
+      "$DEV_DDTOOL_SERVICE" "$DEV_DDTOOL_DATACENTER"
+    ;;
+  *) usage ;;
+esac

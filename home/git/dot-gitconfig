@@ -31,10 +31,6 @@
 	fp = !git push origin $(git branch-current) --force-with-lease
 	emend = commit --amend
 	kill-stale = !git status --porcelain | awk '{print $2}' | xargs rm -rf
-[user]
-	name = Joe McGovern
-	email = joe.m.mcgovern@protonmail.com
-	signingKey = 18FAE24E4BA3C2DC
 [push]
 	default = matching
 [filter "lfs"]
@@ -46,7 +42,7 @@
 	editor = vim
 	excludesfile = ~/.gitignore
 	pager = ~/scripts/diff-it.sh
-        fsmonitor = true
+	fsmonitor = false
 [commit]
 	gpgsign = true
 [color]

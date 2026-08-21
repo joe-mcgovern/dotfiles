@@ -20,6 +20,31 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
 
+dotfiles_root() {
+  local script_path
+  script_path="$(realpath "$0")"
+  cd "$(dirname "$script_path")/../../../.." && pwd
+}
+
+load_private_config() {
+  local root config
+  root="$(dotfiles_root)"
+  config="${DOTFILES_PRIVATE_CONFIG:-$root/.private/dev.env}"
+  [[ -r "$config" ]] || die "private config not found: $config (copy config/private.env.example to .private/dev.env)"
+  # shellcheck disable=SC1090
+  source "$config"
+  local variable
+  for variable in DEV_PI_CONFIG_REPOSITORY DEV_PI_PACKAGES_REPOSITORY \
+    DEV_PI_PACKAGES_PATH DEV_PRIMARY_REPOSITORY_ROOT DEV_DDTOOL_SERVICE \
+    DEV_DDTOOL_DATACENTER; do
+    [[ -n "${!variable:-}" ]] || die "missing $variable in $config"
+  done
+}
+
+encode() {
+  printf '%s' "$1" | base64
+}
+
 validate_name() {
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die "invalid workspace name: $1"
 }
@@ -157,6 +182,7 @@ sync_workspace() {
   require_command ssh
   require_command ssh-add
   require_command workspaces
+  load_private_config
 
   local name="$1" repository="${2:-}" branch="${3:-}"
   validate_name "$name"
@@ -170,7 +196,14 @@ sync_workspace() {
     branch_encoded="$(printf '%s' "$branch" | base64)"
   fi
 
-  ssh -o BatchMode=yes "$(workspace_alias "$name")" bash -s -- "$repository_encoded" "$branch_encoded" <<'REMOTE'
+  ssh -o BatchMode=yes "$(workspace_alias "$name")" bash -s -- \
+    "$repository_encoded" "$branch_encoded" \
+    "$(encode "$DEV_PI_CONFIG_REPOSITORY")" \
+    "$(encode "$DEV_PI_PACKAGES_REPOSITORY")" \
+    "$(encode "$DEV_PI_PACKAGES_PATH")" \
+    "$(encode "$DEV_PRIMARY_REPOSITORY_ROOT")" \
+    "$(encode "$DEV_DDTOOL_SERVICE")" \
+    "$(encode "$DEV_DDTOOL_DATACENTER")" <<'REMOTE'
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.bun/bin:$PATH"
@@ -178,6 +211,12 @@ export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.bun/bin:$PATH"
 repository=""
 branch=""
 metadata_dir="$HOME/.config/workspace-dev"
+pi_repository="$(printf '%s' "$3" | base64 --decode)"
+packages_repository="$(printf '%s' "$4" | base64 --decode)"
+packages_path="$(printf '%s' "$5" | base64 --decode)"
+primary_root="$(printf '%s' "$6" | base64 --decode)"
+auth_service="$(printf '%s' "$7" | base64 --decode)"
+auth_datacenter="$(printf '%s' "$8" | base64 --decode)"
 if [[ "${1:--}" != - ]]; then
   repository="$(printf '%s' "$1" | base64 --decode)"
   branch="$(printf '%s' "$2" | base64 --decode)"
@@ -236,7 +275,7 @@ sync_repository() {
   git -C "$destination" pull --ff-only
 }
 
-mkdir -p "$HOME/dev" "$HOME/dd" "$HOME/go/src/github.com/DataDog" "$metadata_dir"
+mkdir -p "$HOME/dev" "$HOME/$primary_root" "$HOME/$(dirname "$packages_path")" "$metadata_dir"
 
 if [[ -n "$repository" ]]; then
   [[ "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
@@ -249,7 +288,7 @@ if [[ -n "$repository" ]]; then
   }
 
   primary_url="git@github.com:${repository}.git"
-  primary_dir="$HOME/dd/${repository##*/}"
+  primary_dir="$HOME/$primary_root/${repository##*/}"
   if [[ -e "$primary_dir" && ! -d "$primary_dir/.git" ]]; then
     echo "workspace-dev: existing primary repository path is not a Git checkout: $primary_dir" >&2
     exit 1
@@ -271,8 +310,8 @@ if [[ -n "$repository" ]]; then
   printf '%s\n' "$branch" > "$metadata_dir/branch"
 fi
 
-sync_repository git@github.com:joe-mcgovern/pi-config.git "$HOME/dev/pi-config"
-sync_repository git@github.com:ddoghq-sandbox/datadog-pi-packages.git "$HOME/go/src/github.com/DataDog/datadog-pi-packages"
+sync_repository "git@github.com:${pi_repository}.git" "$HOME/dev/pi-config"
+sync_repository "git@github.com:${packages_repository}.git" "$HOME/$packages_path"
 
 [[ -x "$HOME/dev/dotfiles/install.sh" ]] || {
   echo "workspace-dev: missing dotfiles installer at $HOME/dev/dotfiles/install.sh" >&2
@@ -290,8 +329,8 @@ fi
 
 "$HOME/dev/pi-config/install.sh"
 
-if ! ddtool auth token rapid-ai-platform --datacenter us1.ddbuild.io >/dev/null 2>&1; then
-  ddtool auth login --mode auth-code --datacenter us1.ddbuild.io </dev/null
+if ! ddtool auth token "$auth_service" --datacenter "$auth_datacenter" >/dev/null 2>&1; then
+  ddtool auth login --mode auth-code --datacenter "$auth_datacenter" </dev/null
 fi
 
 models_ready() {
@@ -324,15 +363,24 @@ verify_workspace() {
   [[ $# -eq 1 ]] || usage
   require_command ssh
   require_command workspaces
+  load_private_config
 
   local name="$1"
   validate_name "$name"
   configure_workspace_ssh "$name"
 
-  ssh -o BatchMode=yes "$(workspace_alias "$name")" 'bash -s' <<'REMOTE'
+  ssh -o BatchMode=yes "$(workspace_alias "$name")" bash -s -- \
+    "$(encode "$DEV_PI_CONFIG_REPOSITORY")" \
+    "$(encode "$DEV_PI_PACKAGES_REPOSITORY")" \
+    "$(encode "$DEV_PI_PACKAGES_PATH")" \
+    "$(encode "$DEV_PRIMARY_REPOSITORY_ROOT")" <<'REMOTE'
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.bun/bin:$PATH"
+pi_repository="$(printf '%s' "$1" | base64 --decode)"
+packages_repository="$(printf '%s' "$2" | base64 --decode)"
+packages_path="$(printf '%s' "$3" | base64 --decode)"
+primary_root="$(printf '%s' "$4" | base64 --decode)"
 [[ "$(uname -m)" == x86_64 ]] || {
   echo "workspace-dev: expected x86_64, found $(uname -m)" >&2
   exit 1
@@ -359,7 +407,7 @@ tmux -L workspace-dev kill-server
   exit 1
 }
 
-for checkout in "$HOME/dev/pi-config" "$HOME/go/src/github.com/DataDog/datadog-pi-packages"; do
+for checkout in "$HOME/dev/pi-config" "$HOME/$packages_path"; do
   [[ -d "$checkout/.git" ]] || {
     echo "workspace-dev: missing repository checkout: $checkout" >&2
     exit 1
@@ -376,12 +424,12 @@ ssh_repository_identity() {
   printf '%s\n' "${repository%.git}"
 }
 
-[[ "$(ssh_repository_identity "$(git -C "$HOME/dev/pi-config" remote get-url origin)")" == joe-mcgovern/pi-config ]] || {
+[[ "$(ssh_repository_identity "$(git -C "$HOME/dev/pi-config" remote get-url origin)")" == "$pi_repository" ]] || {
   echo "workspace-dev: pi-config origin is not credential-free SSH" >&2
   exit 1
 }
-[[ "$(ssh_repository_identity "$(git -C "$HOME/go/src/github.com/DataDog/datadog-pi-packages" remote get-url origin)")" == ddoghq-sandbox/datadog-pi-packages ]] || {
-  echo "workspace-dev: datadog-pi-packages origin is not credential-free SSH" >&2
+[[ "$(ssh_repository_identity "$(git -C "$HOME/$packages_path" remote get-url origin)")" == "$packages_repository" ]] || {
+  echo "workspace-dev: packages origin is not credential-free SSH" >&2
   exit 1
 }
 
@@ -395,7 +443,7 @@ repository="$(cat "$metadata_dir/repository")"
   echo "workspace-dev: primary repository metadata is invalid" >&2
   exit 1
 }
-primary_dir="$HOME/dd/${repository##*/}"
+primary_dir="$HOME/$primary_root/${repository##*/}"
 [[ -d "$primary_dir/.git" ]] || {
   echo "workspace-dev: primary repository checkout is missing: $primary_dir" >&2
   exit 1

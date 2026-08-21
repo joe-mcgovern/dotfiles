@@ -73,13 +73,14 @@ cmd_add() {
 SKIP_STOW=(claude)
 case "$(uname -s)" in
   Linux)
-    SKIP_STOW+=(git)
+    SKIP_STOW+=(git gnupg)
     if [[ -f "$HOME/.gitconfig" && ! -L "$HOME/.gitconfig" ]] \
-      && head -3 "$HOME/.gitconfig" 2>/dev/null | grep -q '^# Managed by workspaces$'; then
+      && head -3 "$HOME/.gitconfig" 2>/dev/null \
+        | grep -Eq '^# Managed by (workspaces|devbox-dev)$'; then
       SKIP_STOW+=(git-linux)
     fi
     ;;
-  Darwin) SKIP_STOW+=(git-linux) ;;
+  Darwin) SKIP_STOW+=(git-linux gnupg-linux) ;;
 esac
 
 is_skipped_package() {
@@ -93,6 +94,13 @@ is_skipped_package() {
 
 prepare_package_target() {
   local package="$1"
+  if [[ "$package" == gnupg || "$package" == gnupg-linux ]]; then
+    if [[ ! -e "$HOME/.gnupg" ]]; then
+      mkdir -p "$HOME/.gnupg"
+      chmod 700 "$HOME/.gnupg"
+    fi
+    return 0
+  fi
   [[ "$package" == zsh && "$(uname -s)" == Linux ]] || return 0
   [[ -f "$HOME/.zshrc" && ! -L "$HOME/.zshrc" ]] || return 0
 

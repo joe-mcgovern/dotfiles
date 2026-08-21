@@ -1,5 +1,9 @@
 .DS_Store
 __pycache__/
+.private/
+.env
+.env.*
+*.private.env
 
 home/vim/.vim/undo/*
 home/vim/.vim/pack/
@@ -7,6 +11,17 @@ home/vim/.vim/pack/
 # Sensitive files
 home/gh/.config/gh/hosts.yml
 home/graphite/.config/graphite/user_config
+**/auth.json
+**/.credentials.json
+**/*.pem
+**/*.key
+**/id_rsa*
+**/id_ed25519*
+**/private-keys-v1.d/
+**/openpgp-revocs.d/
+**/secring.gpg
+**/pubring.kbx
+**/trustdb.gpg
 
 # Alacritty themes (external repo, not tracked)
 home/alacritty/.config/alacritty/themes/

@@ -12,7 +12,9 @@ install_linux_packages() {
 
   info "Installing base packages..."
   sudo apt-get install -y -qq \
+    apparmor \
     bc \
+    bubblewrap \
     ca-certificates \
     curl \
     fzf \
@@ -27,6 +29,28 @@ install_linux_packages() {
     wget \
     zoxide \
     zsh
+}
+
+install_bwrap_apparmor_profile() {
+  [[ -r /sys/module/apparmor/parameters/enabled ]] || return 0
+  grep -Fqx Y /sys/module/apparmor/parameters/enabled || return 0
+  [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]] \
+    || return 0
+
+  local source="$DOTFILES_DIR/config/bwrap.apparmor"
+  local target=/etc/apparmor.d/bwrap
+  if [[ -e "$target" ]] && ! cmp -s "$source" "$target"; then
+    die "refusing to replace customized AppArmor profile: $target"
+  fi
+
+  info "Installing Bubblewrap AppArmor profile for Codex sandboxing..."
+  sudo apparmor_parser -Q "$source"
+  sudo install -m 0644 "$source" "$target"
+  sudo apparmor_parser -r "$target"
+
+  bwrap --unshare-user --uid 0 --gid 0 --unshare-net \
+    --ro-bind / / --dev /dev --proc /proc /bin/true \
+    || die "Bubblewrap user/network namespace smoke test failed"
 }
 
 install_neovim() {
@@ -187,6 +211,7 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64)
     command -v apt-get >/dev/null 2>&1 || die "apt-get is required on Linux x86_64"
     install_linux_packages
+    install_bwrap_apparmor_profile
     export PATH="$HOME/.local/bin:$PATH"
     install_neovim
     install_starship

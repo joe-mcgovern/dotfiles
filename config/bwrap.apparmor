@@ -1,0 +1,12 @@
+# Allow Bubblewrap to create the unprivileged user/network namespaces it is
+# specifically designed to manage. Ubuntu's global restriction remains active
+# for every other unconfined executable.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
