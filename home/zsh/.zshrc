@@ -24,6 +24,9 @@ export PATH="$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$PATH"
 export PATH="/usr/local/go/bin:$PATH"
 export PATH="$HOME/go/bin:$PATH"
 
+# Add the rustup-managed Rust toolchain to path
+[[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
+
 # ----- Plugins ---------------------------------------------------------------
 # Reduced plugin set for faster startup
 plugins=(
