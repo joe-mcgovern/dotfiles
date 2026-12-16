@@ -102,6 +102,38 @@ class DotfilesHelperTest(unittest.TestCase):
             self.assertTrue((home / ".gitconfig").is_file())
             self.assertFalse((home / ".gitconfig").is_symlink())
 
+    def test_linux_rerun_preserves_hab_managed_gitconfig(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "home"
+            bin_dir = root / "bin"
+            log = root / "stow.log"
+            home.mkdir()
+            bin_dir.mkdir()
+            (home / ".gitconfig").write_text(
+                "# Added by refresh-github-tokens for unattended GitHub access.\n"
+                "[include]\n\tpath = /home/bits/.config/gh-agent-gitconfig\n"
+            )
+            (bin_dir / "stow").write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STOW_LOG"\n')
+            (bin_dir / "stow").chmod(0o755)
+            (bin_dir / "uname").write_text("#!/bin/sh\necho Linux\n")
+            (bin_dir / "uname").chmod(0o755)
+            env = os.environ.copy()
+            env.update(HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin", STOW_LOG=str(log))
+
+            subprocess.run(
+                [ROOT / "bin/dotfiles", "stow"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            )
+
+            calls = log.read_text().splitlines()
+            self.assertTrue(all("git-linux" not in call for call in calls))
+            self.assertTrue((home / ".gitconfig").is_file())
+            self.assertFalse((home / ".gitconfig").is_symlink())
+
     def test_linux_preserves_the_known_workspace_zsh_template(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

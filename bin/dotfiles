@@ -76,7 +76,7 @@ case "$(uname -s)" in
     SKIP_STOW+=(git gnupg)
     if [[ -f "$HOME/.gitconfig" && ! -L "$HOME/.gitconfig" ]] \
       && head -3 "$HOME/.gitconfig" 2>/dev/null \
-        | grep -Eq '^# Managed by (workspaces|devbox-dev)$'; then
+        | grep -Eq '^# (Managed by (workspaces|devbox-dev)|Added by refresh-github-tokens for unattended GitHub access\.)$'; then
       SKIP_STOW+=(git-linux)
     fi
     ;;
